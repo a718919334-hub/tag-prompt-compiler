@@ -1,129 +1,139 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TAG to 3D Asset Prompt Compiler</title>
+    <title>TAG 转 3D 资产提示词编译器</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <main class="app-shell">
       <section id="setupPage" class="setup-page">
         <div class="brand-block">
-          <p class="eyebrow">3D Asset Semantic Compiler</p>
-          <h1>TAG to Prompt Setup</h1>
+          <p class="eyebrow">3D 资产语义编译器</p>
+          <h1>TAG 转提示词 · 设置</h1>
         </div>
 
         <form id="setupForm" class="setup-form">
           <label class="field tag-field">
             <span>TAG</span>
-            <input id="tagInput" name="tag" autocomplete="off" placeholder="Enter one asset tag" required />
+            <input id="tagInput" name="tag" autocomplete="off" placeholder="输入一个资产 TAG" required />
           </label>
 
-          <label class="field">
-            <span>Prompt model</span>
-            <select id="promptModelSelect" name="promptModel"></select>
-          </label>
+          <div id="selectedModels" class="selected-models">
+            <span class="selected-chip">
+              <span class="selected-chip-label">提示词</span>
+              <span id="selectedPromptName">—</span>
+            </span>
+            <span class="selected-chip">
+              <span class="selected-chip-label">生图</span>
+              <span id="selectedImageName">—</span>
+            </span>
+          </div>
 
-          <label class="field">
-            <span>Image test model</span>
-            <select id="imageModelSelect" name="imageModel"></select>
-          </label>
+          <div class="field model-field">
+            <span>提示词模型 · Lumina</span>
+            <div id="promptModelGrid" class="model-grid"><div class="model-empty">正在加载提示词模型…</div></div>
+            <p id="promptModelStatus" class="inline-status">正在加载提示词模型…</p>
+          </div>
+
+          <div class="field model-field">
+            <span>生图模型 · DeerAPI</span>
+            <div id="imageModelGrid" class="model-grid"><div class="model-empty">正在加载生图模型…</div></div>
+            <p id="imageModelStatus" class="inline-status">正在加载生图模型…</p>
+          </div>
 
           <label class="field compact-field">
-            <span>Prompt count</span>
-            <input id="countInput" name="count" type="number" min="1" max="50" value="8" />
+            <span>提示词数量</span>
+            <input id="countInput" name="count" type="number" min="1" max="50" value="9" />
           </label>
 
           <details class="advanced-panel">
-            <summary>Prompt profile</summary>
+            <summary>提示词配置</summary>
             <div class="advanced-grid">
               <label class="field">
-                <span>Use intent</span>
+                <span>用途意图</span>
                 <select id="intentSelect" name="intent">
-                  <option value="auto">Auto resolve</option>
-                  <option value="neutral 3D asset">Neutral 3D asset</option>
-                  <option value="product-like object">Product-like object</option>
-                  <option value="anatomical reference">Anatomical reference</option>
-                  <option value="industrial component">Industrial component</option>
-                  <option value="collectible figurine">Collectible figurine</option>
-                  <option value="stylized game asset">Stylized game asset</option>
-                  <option value="realistic scan-like asset">Realistic scan-like asset</option>
-                  <option value="toy-like model">Toy-like model</option>
-                  <option value="fantasy concept asset">Fantasy concept asset</option>
-                  <option value="sci-fi concept asset">Sci-fi concept asset</option>
-                  <option value="architectural kit piece">Architectural kit piece</option>
-                  <option value="modular asset component">Modular asset component</option>
-                  <option value="character reference asset">Character reference asset</option>
+                  <option value="auto">自动判定</option>
+                  <option value="neutral 3D asset">中性 3D 资产</option>
+                  <option value="product-like object">产品类物体</option>
+                  <option value="anatomical reference">解剖参考</option>
+                  <option value="industrial component">工业部件</option>
+                  <option value="collectible figurine">收藏摆件</option>
+                  <option value="stylized game asset">风格化游戏资产</option>
+                  <option value="realistic scan-like asset">拟真扫描类资产</option>
+                  <option value="toy-like model">玩具类模型</option>
+                  <option value="fantasy concept asset">奇幻概念资产</option>
+                  <option value="sci-fi concept asset">科幻概念资产</option>
+                  <option value="architectural kit piece">建筑套件组件</option>
+                  <option value="modular asset component">模块化资产组件</option>
+                  <option value="character reference asset">角色参考资产</option>
                 </select>
               </label>
 
               <label class="field">
-                <span>Style</span>
+                <span>风格</span>
                 <select id="styleSelect" name="style">
-                  <option value="auto">Auto resolve</option>
-                  <option value="realistic">Realistic</option>
-                  <option value="lightly stylized">Lightly stylized</option>
-                  <option value="toy-like">Toy-like</option>
-                  <option value="hand-painted">Hand-painted</option>
-                  <option value="low-poly">Low-poly</option>
-                  <option value="fantasy concept">Fantasy concept</option>
-                  <option value="sci-fi concept">Sci-fi concept</option>
+                  <option value="auto">自动判定</option>
+                  <option value="realistic">写实</option>
+                  <option value="lightly stylized">轻度风格化</option>
+                  <option value="toy-like">玩具感</option>
+                  <option value="hand-painted">手绘</option>
+                  <option value="low-poly">低多边形</option>
+                  <option value="fantasy concept">奇幻概念</option>
+                  <option value="sci-fi concept">科幻概念</option>
                 </select>
               </label>
 
               <label class="field">
-                <span>Diversity</span>
+                <span>多样性</span>
                 <select id="diversitySelect" name="diversity">
-                  <option value="balanced">Balanced</option>
-                  <option value="expanded" selected>Expanded</option>
-                  <option value="maximum">Maximum safe</option>
+                  <option value="balanced">均衡</option>
+                  <option value="expanded" selected>扩展</option>
+                  <option value="maximum">最大（安全）</option>
                 </select>
               </label>
             </div>
           </details>
 
-          <p id="promptModelStatus" class="inline-status">Loading prompt models...</p>
-          <p id="imageModelStatus" class="inline-status">Loading image models...</p>
-
-          <button class="compile-button" type="submit">Generate</button>
+          <button class="compile-button" type="submit">生成</button>
         </form>
       </section>
 
       <section id="resultPage" class="result-page is-hidden">
         <header class="result-header">
           <div>
-            <button id="backButton" class="ghost-button slim-button" type="button">Back</button>
-            <p class="eyebrow">Prompt Test Workspace</p>
-            <h1 id="resultTitle">Generated Prompts</h1>
-            <p id="selectedImageModelText" class="section-subtitle">Image test model: -</p>
+            <button id="backButton" class="ghost-button slim-button" type="button">返回</button>
+            <p class="eyebrow">提示词测试工作台</p>
+            <h1 id="resultTitle">已生成提示词</h1>
+            <p id="selectedImageModelText" class="section-subtitle">生图测试模型：-</p>
           </div>
           <div class="button-row">
-            <button id="copyAllButton" class="ghost-button" type="button">Copy All</button>
-            <button id="exportImagesButton" class="ghost-button" type="button">Export Images</button>
-            <button id="batchTestButton" class="compile-button" type="button">Batch Test</button>
+            <button id="copyAllButton" class="ghost-button" type="button">复制全部</button>
+            <button id="exportImagesButton" class="ghost-button" type="button">导出图片</button>
+            <button id="batchTestButton" class="compile-button" type="button">批量测试</button>
           </div>
         </header>
 
         <section class="status-strip" aria-live="polite">
           <div>
-            <span class="status-label">Route</span>
+            <span class="status-label">路由</span>
             <strong id="routeTag">-</strong>
           </div>
           <div>
-            <span class="status-label">Locked identity</span>
+            <span class="status-label">锁定身份</span>
             <strong id="lockedIdentity">-</strong>
           </div>
           <div>
-            <span class="status-label">Asset mode</span>
+            <span class="status-label">资产模式</span>
             <strong id="assetMode">-</strong>
           </div>
           <div>
-            <span class="status-label">Diversity</span>
+            <span class="status-label">多样性</span>
             <strong id="diversitySummary">-</strong>
           </div>
           <div>
-            <span class="status-label">Validation</span>
+            <span class="status-label">校验</span>
             <strong id="validationSummary">-</strong>
           </div>
         </section>
@@ -131,24 +141,29 @@
         <section class="output-section">
           <div class="section-head">
             <div>
-              <h2>Prompts and image previews</h2>
-              <p id="batchSummary" class="section-subtitle">Generate prompts from the setup page first.</p>
+              <h2>提示词与图片预览</h2>
+              <p id="batchSummary" class="section-subtitle">请先在设置页生成提示词。</p>
             </div>
           </div>
-          <div id="promptGrid" class="prompt-grid empty-state">Generated prompts will appear here.</div>
+          <div id="promptGrid" class="prompt-grid empty-state">生成的提示词将显示在这里。</div>
         </section>
 
         <section class="output-section compact-log-section">
           <div class="section-head">
             <div>
-              <h2>Quality Check</h2>
-              <p class="section-subtitle">Only drift or redundancy issues are surfaced here.</p>
+              <h2>质量检查</h2>
+              <p class="section-subtitle">仅展示偏移或冗余类问题。</p>
             </div>
           </div>
-          <div id="validationLog" class="log-list empty-state">No issues yet.</div>
+          <div id="validationLog" class="log-list empty-state">暂无问题。</div>
         </section>
       </section>
     </main>
+
+    <div id="imageLightbox" class="lightbox is-hidden" aria-hidden="true">
+      <button id="lightboxClose" class="lightbox-close" type="button" aria-label="关闭">×</button>
+      <img id="lightboxImage" src="" alt="放大预览" />
+    </div>
 
     <script src="./app.js"></script>
   </body>

@@ -12,6 +12,26 @@ const deerApiTimeoutMs = Number(process.env.DEERAPI_TIMEOUT_MS || 120000);
 const lumaApiBaseUrl = process.env.LUMA_API_BASE_URL || "https://api.lumalabs.ai";
 const lumaModelsEndpoint = process.env.LUMA_MODELS_ENDPOINT || "";
 const lumaChatEndpoint = process.env.LUMA_CHAT_ENDPOINT || "";
+const mjPollTimeoutMs = Number(process.env.MJ_POLL_TIMEOUT_MS || 240000);
+const lumaGenTimeoutMs = Number(process.env.LUMA_GEN_TIMEOUT_MS || 120000);
+
+// DeerAPI image-generation lineup with proper display names, grouped by
+// the three request flows this server supports:
+//   - Gemini / Nano Banana -> /v1beta/models/{id}:generateContent
+//   - gpt-image            -> /v1/images/generations
+//   - Midjourney           -> /mj/submit/imagine + poll
+const IMAGE_MODEL_CATALOG = [
+  { id: "gemini-3.1-flash-image-preview", name: "Nano Banana 2 · Gemini 3.1 Flash" },
+  { id: "gemini-3-pro-image-preview", name: "Nano Banana Pro · Gemini 3 Pro" },
+  { id: "gemini-2.5-flash-image", name: "Nano Banana · Gemini 2.5 Flash" },
+  { id: "gemini-2.0-flash-exp-image-generation", name: "Gemini 2.0 Flash · image" },
+  { id: "gpt-image-2", name: "GPT Image 2" },
+  { id: "gpt-image-1.5", name: "GPT Image 1.5" },
+  { id: "gpt-image-1", name: "GPT Image 1" },
+  { id: "gpt-image-1-mini", name: "GPT Image 1 mini" },
+  { id: "midjourney", name: "Midjourney" },
+  { id: "niji-journey", name: "Niji Journey" },
+];
 
 listenWithFallback(port);
 
@@ -54,6 +74,10 @@ function createServer() {
         return handleLumaValidation(req, res);
       }
 
+      if (req.method === "POST" && url.pathname === "/api/luma/generate") {
+        return handleLumaGenerate(req, res);
+      }
+
       if (req.method === "POST" && url.pathname === "/api/deer/generate") {
         return handleImageGeneration(req, res);
       }
@@ -73,14 +97,14 @@ async function handleImageGeneration(req, res) {
   const apiKey = process.env.DEERAPI_API_KEY;
   if (!apiKey) {
     return sendJson(res, 500, {
-      error: `DEERAPI_API_KEY is not configured. Put it in ${path.join(root, ".env.local")}`,
+      error: `未配置 DEERAPI_API_KEY，请写入 ${path.join(root, ".env.local")}`,
     });
   }
 
   const body = await readJson(req);
   const prompt = String(body.prompt || "").trim();
   if (!prompt) {
-    return sendJson(res, 400, { error: "Missing prompt." });
+    return sendJson(res, 400, { error: "缺少提示词。" });
   }
 
   const model = body.model || "gemini-3.1-flash-image-preview";
@@ -91,6 +115,34 @@ async function handleImageGeneration(req, res) {
     "Keep one centered subject, clear silhouette, no extra scenery, no text, no watermark.",
   ].join("\n");
 
+  const provider = imageProviderFor(model);
+  if (provider === "gpt-image") {
+    return generateWithGptImage(res, apiKey, model, imagePrompt, aspectRatio);
+  }
+  if (provider === "midjourney") {
+    return generateWithMidjourney(res, apiKey, model, imagePrompt, aspectRatio);
+  }
+  return generateWithGemini(res, apiKey, model, imagePrompt, aspectRatio);
+}
+
+// Route a model id to the DeerAPI flow that can actually drive it.
+function imageProviderFor(model) {
+  const text = String(model || "").toLowerCase();
+  if (text.includes("midjourney") || text.includes("niji")) return "midjourney";
+  if (text.startsWith("gpt-image")) return "gpt-image";
+  return "gemini";
+}
+
+// gpt-image only supports a fixed set of sizes; map the aspect ratio.
+function gptImageSize(aspectRatio) {
+  const ratio = String(aspectRatio || "1:1");
+  if (/16:9|3:2|landscape/i.test(ratio)) return "1536x1024";
+  if (/9:16|2:3|portrait/i.test(ratio)) return "1024x1536";
+  return "1024x1024";
+}
+
+// Gemini / Nano Banana — native Google generateContent endpoint.
+async function generateWithGemini(res, apiKey, model, imagePrompt, aspectRatio) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), deerApiTimeoutMs);
 
@@ -108,7 +160,8 @@ async function handleImageGeneration(req, res) {
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: imagePrompt }] }],
           generationConfig: {
-            responseModalities: ["TEXT", "IMAGE"],
+            // Image only — skip the extra text generation for lower latency.
+            responseModalities: ["IMAGE"],
             imageConfig: { aspectRatio },
           },
         }),
@@ -118,8 +171,8 @@ async function handleImageGeneration(req, res) {
     const isAbort = error.name === "AbortError";
     return sendJson(res, isAbort ? 504 : 502, {
       error: isAbort
-        ? "DeerAPI image generation timed out."
-        : `Could not reach DeerAPI: ${formatNetworkError(error)}.`,
+        ? "DeerAPI 生图超时。"
+        : `无法连接 DeerAPI：${formatNetworkError(error)}。`,
     });
   } finally {
     clearTimeout(timeout);
@@ -130,36 +183,138 @@ async function handleImageGeneration(req, res) {
 
   if (!upstream.ok) {
     return sendJson(res, upstream.status, {
-      error: extractErrorMessage(payload) || raw || `DeerAPI request failed with ${upstream.status}.`,
+      error: extractErrorMessage(payload) || raw || `DeerAPI 请求失败（${upstream.status}）。`,
     });
   }
 
   const image = extractImage(payload);
   if (!image) {
-    return sendJson(res, 502, {
-      error: "DeerAPI response did not contain an image.",
-    });
+    return sendJson(res, 502, { error: "DeerAPI 返回中不包含图片。" });
   }
 
   return sendJson(res, 200, image);
 }
 
-async function handleDeerModels(res) {
-  const configuredModels = parseModelList(process.env.DEER_IMAGE_MODELS);
-  const fallbackModels = configuredModels.length
-    ? configuredModels
-    : [
-        "gemini-3.1-flash-image-preview",
-        "gemini-2.5-flash-image-preview",
-        "gemini-2.0-flash-preview-image-generation",
-      ];
+// gpt-image — OpenAI-style images/generations endpoint.
+async function generateWithGptImage(res, apiKey, model, imagePrompt, aspectRatio) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), deerApiTimeoutMs);
 
+  let upstream;
+  try {
+    upstream = await fetch(`${deerApiBaseUrl}/v1/images/generations`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        prompt: imagePrompt,
+        size: gptImageSize(aspectRatio),
+        n: 1,
+        output_format: "png",
+      }),
+    });
+  } catch (error) {
+    const isAbort = error.name === "AbortError";
+    return sendJson(res, isAbort ? 504 : 502, {
+      error: isAbort
+        ? "DeerAPI 生图超时。"
+        : `无法连接 DeerAPI：${formatNetworkError(error)}。`,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const raw = await upstream.text();
+  const payload = safeJsonParse(raw);
+
+  if (!upstream.ok) {
+    return sendJson(res, upstream.status, {
+      error: extractErrorMessage(payload) || raw || `DeerAPI 请求失败（${upstream.status}）。`,
+    });
+  }
+
+  const image = extractImage(payload);
+  if (!image) {
+    return sendJson(res, 502, { error: "DeerAPI 返回中不包含图片。" });
+  }
+
+  return sendJson(res, 200, image);
+}
+
+// Midjourney — async: submit an imagine task, then poll until it resolves.
+// Output is Midjourney's 2x2 grid image URL.
+async function generateWithMidjourney(res, apiKey, model, imagePrompt, aspectRatio) {
+  const botType = /niji/i.test(model) ? "NIJI_JOURNEY" : "MID_JOURNEY";
+  const arParam = aspectRatio && aspectRatio !== "1:1" ? ` --ar ${aspectRatio}` : "";
+  const headers = {
+    Authorization: `Bearer ${apiKey}`,
+    "Content-Type": "application/json",
+  };
+
+  let taskId;
+  try {
+    const submit = await fetch(`${deerApiBaseUrl}/mj/submit/imagine`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        prompt: `${imagePrompt}${arParam}`,
+        botType,
+        base64Array: [],
+        accountFilter: { modes: ["FAST"] },
+      }),
+    });
+    const submitPayload = safeJsonParse(await submit.text());
+    taskId = submitPayload.result;
+    if (!submit.ok || !taskId) {
+      return sendJson(res, 502, {
+        error: submitPayload.description || extractErrorMessage(submitPayload) || "Midjourney 提交失败。",
+      });
+    }
+  } catch (error) {
+    return sendJson(res, 502, {
+      error: `无法连接 DeerAPI Midjourney：${formatNetworkError(error)}。`,
+    });
+  }
+
+  const deadline = Date.now() + mjPollTimeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(4000);
+    let task;
+    try {
+      const fetchRes = await fetch(`${deerApiBaseUrl}/mj/task/${encodeURIComponent(taskId)}/fetch`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      task = safeJsonParse(await fetchRes.text());
+    } catch (error) {
+      continue;
+    }
+
+    if (task.status === "SUCCESS" && task.imageUrl) {
+      return sendJson(res, 200, { imageUrl: task.imageUrl, source: "midjourney" });
+    }
+    if (task.status === "FAILURE") {
+      return sendJson(res, 502, { error: task.failReason || "Midjourney 生成失败。" });
+    }
+  }
+
+  return sendJson(res, 504, { error: "Midjourney 生成超时。" });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function handleDeerModels(res) {
   const apiKey = process.env.DEERAPI_API_KEY;
   if (!apiKey) {
     return sendJson(res, 200, {
       configured: false,
-      models: fallbackModels.map(modelRecord),
-      note: "DEERAPI_API_KEY is not configured. Showing fallback image models.",
+      models: IMAGE_MODEL_CATALOG,
+      note: "未配置 DEERAPI_API_KEY，显示默认生图模型。",
     });
   }
 
@@ -171,29 +326,36 @@ async function handleDeerModels(res) {
     if (!response.ok) {
       return sendJson(res, 200, {
         configured: true,
-        models: fallbackModels.map(modelRecord),
-        note: extractErrorMessage(payload) || "Could not list DeerAPI models. Showing fallback image models.",
+        models: IMAGE_MODEL_CATALOG,
+        note: extractErrorMessage(payload) || "无法获取 DeerAPI 模型列表，显示默认生图模型。",
       });
     }
 
-    const models = normalizeModelPayload(payload)
-      .filter((model) => isLikelyImageModel(model.id, model.raw))
-      .map((model) => ({ id: model.id, name: model.name || model.id }));
+    // Keep catalog entries the key can actually reach. Midjourney runs
+    // through a separate async flow that isn't in the model list, so it
+    // is always offered.
+    const liveIds = new Set(normalizeModelPayload(payload).map((model) => model.id));
+    const models = IMAGE_MODEL_CATALOG.filter(
+      (model) => isAlwaysOnImageModel(model.id) || liveIds.has(model.id),
+    );
 
     return sendJson(res, 200, {
       configured: true,
-      models: models.length ? models : fallbackModels.map(modelRecord),
-      note: models.length
-        ? "Loaded DeerAPI models from the configured key."
-        : "DeerAPI model list returned no obvious image models. Showing fallback image models.",
+      models: models.length ? models : IMAGE_MODEL_CATALOG,
+      note: `已加载 ${models.length} 个 DeerAPI 生图模型。`,
     });
   } catch (error) {
     return sendJson(res, 200, {
       configured: true,
-      models: fallbackModels.map(modelRecord),
-      note: `Could not reach DeerAPI model list: ${formatNetworkError(error)}. Showing fallback image models.`,
+      models: IMAGE_MODEL_CATALOG,
+      note: `无法连接 DeerAPI 模型列表：${formatNetworkError(error)}。显示默认生图模型。`,
     });
   }
+}
+
+function isAlwaysOnImageModel(id) {
+  const text = String(id || "").toLowerCase();
+  return text.includes("midjourney") || text.includes("niji");
 }
 
 async function handleLumaModels(res) {
@@ -218,7 +380,7 @@ async function handleLumaModels(res) {
       return sendJson(res, 200, {
         configured: false,
         models: [localModel, ...configuredPromptModels],
-        note: "LUMA_API_KEY is not configured yet. Local compiler is active.",
+        note: "尚未配置 LUMA_API_KEY，本地编译器已启用。",
       });
     }
 
@@ -228,9 +390,9 @@ async function handleLumaModels(res) {
       models: [localModel, ...(configuredPromptModels.length ? configuredPromptModels : defaultLumaModels)],
       note: probe.ok
         ? configuredPromptModels.length
-          ? "LUMA_API_KEY appears valid. Showing configured prompt model whitelist."
-          : "LUMA_API_KEY appears valid. Showing current default Luma model set."
-        : `LUMA_API_KEY is configured, but live entitlement discovery is unavailable. ${probe.note}`,
+          ? "LUMA_API_KEY 有效，显示配置的提示词模型白名单。"
+          : "LUMA_API_KEY 有效，显示当前默认 Lumina 模型集。"
+        : `LUMA_API_KEY 已配置，但无法在线探测权限。${probe.note}`,
     });
   }
 
@@ -246,25 +408,31 @@ async function handleLumaModels(res) {
       return sendJson(res, 200, {
         configured: true,
         models: [localModel],
-        note: extractErrorMessage(payload) || "Could not list Luma models. Local compiler is active.",
+        note: extractErrorMessage(payload) || "无法获取 Lumina 模型列表，本地编译器已启用。",
       });
     }
 
-    const models = normalizeModelPayload(payload).map((model) => ({
-      id: model.id,
-      name: model.name || model.id,
-    }));
+    const models = normalizeModelPayload(payload)
+      .filter((model) => isUsablePromptModel(model.id))
+      .map((model) => ({
+        id: model.id,
+        name: model.name || model.id,
+      }));
 
     return sendJson(res, 200, {
+      // Keep the offline local compiler available alongside the live
+      // provider list so prompt generation never loses its fallback.
       configured: true,
-      models: models.length ? models : [localModel],
-      note: models.length ? "Loaded Luma models from the configured key." : "No Luma models returned. Local compiler is active.",
+      models: models.length ? [localModel, ...models] : [localModel],
+      note: models.length
+        ? `已从配置的密钥加载 ${models.length} 个提示词模型。`
+        : "未返回任何提示词模型，本地编译器已启用。",
     });
   } catch (error) {
     return sendJson(res, 200, {
       configured: true,
       models: [localModel],
-      note: `Could not reach Luma model list: ${formatNetworkError(error)}. Local compiler is active.`,
+      note: `无法连接 Lumina 模型列表：${formatNetworkError(error)}。本地编译器已启用。`,
     });
   }
 }
@@ -274,14 +442,14 @@ async function handleLumaValidation(req, res) {
   const body = await readJson(req);
   const model = String(body.model || "").trim();
   if (!model) {
-    return sendJson(res, 400, { ok: false, error: "Missing prompt model." });
+    return sendJson(res, 400, { ok: false, error: "缺少提示词模型。" });
   }
 
   if (model === "local-semantic-compiler") {
     return sendJson(res, 200, {
       ok: true,
       model,
-      note: "Local compiler is always available.",
+      note: "本地编译器始终可用。",
     });
   }
 
@@ -289,7 +457,7 @@ async function handleLumaValidation(req, res) {
     return sendJson(res, 200, {
       ok: false,
       model,
-      note: "LUMA_API_KEY is not configured.",
+      note: "未配置 LUMA_API_KEY。",
     });
   }
 
@@ -319,7 +487,7 @@ async function handleLumaValidation(req, res) {
         ok: false,
         model,
         status: response.status,
-        note: extractErrorMessage(payload) || raw || `Validation request failed with ${response.status}.`,
+        note: extractErrorMessage(payload) || raw || `校验请求失败（${response.status}）。`,
       });
     }
 
@@ -327,7 +495,7 @@ async function handleLumaValidation(req, res) {
       ok: true,
       model,
       endpoint,
-      note: extractTextResponse(payload) || "Model accepted the validation request.",
+      note: extractTextResponse(payload) || "模型已接受校验请求。",
     });
   } catch (error) {
     return sendJson(res, 200, {
@@ -335,8 +503,66 @@ async function handleLumaValidation(req, res) {
       model,
       note:
         error.name === "AbortError"
-          ? "Validation request timed out."
-          : `Could not reach prompt model endpoint: ${formatNetworkError(error)}.`,
+          ? "校验请求超时。"
+          : `无法连接提示词模型端点：${formatNetworkError(error)}。`,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// Run the selected Lumina model as a chat-completions prompt generator.
+// The client builds the messages from the local identity analysis; this
+// just proxies to the provider and returns the raw text.
+async function handleLumaGenerate(req, res) {
+  const apiKey = process.env.LUMA_API_KEY || process.env.LUMA_API_TOKEN;
+  const body = await readJson(req);
+  const model = String(body.model || "").trim();
+  const messages = Array.isArray(body.messages) ? body.messages : null;
+  if (!model || !messages) {
+    return sendJson(res, 400, { ok: false, error: "缺少 model 或 messages。" });
+  }
+  if (!apiKey) {
+    return sendJson(res, 200, { ok: false, error: "未配置 LUMA_API_KEY。" });
+  }
+
+  const endpoint = lumaChatEndpoint || `${lumaApiBaseUrl.replace(/\/$/, "")}/v1/chat/completions`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), lumaGenTimeoutMs);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: typeof body.temperature === "number" ? body.temperature : 0.9,
+        max_tokens: Number(body.max_tokens) || 2400,
+      }),
+    });
+
+    const raw = await response.text();
+    const payload = safeJsonParse(raw);
+    if (!response.ok) {
+      return sendJson(res, 200, {
+        ok: false,
+        error: extractErrorMessage(payload) || raw || `生成请求失败（${response.status}）。`,
+      });
+    }
+
+    return sendJson(res, 200, { ok: true, content: extractTextResponse(payload) });
+  } catch (error) {
+    return sendJson(res, 200, {
+      ok: false,
+      error:
+        error.name === "AbortError"
+          ? "生成请求超时。"
+          : `无法连接提示词模型端点：${formatNetworkError(error)}。`,
     });
   } finally {
     clearTimeout(timeout);
@@ -360,14 +586,14 @@ async function probeLumaKey(apiKey) {
       if (response.ok || response.status === 400 || response.status === 405) {
         return {
           ok: true,
-          note: `Luma key probe succeeded via ${endpoint}.`,
+          note: `已通过 ${endpoint} 探测到 Luma 密钥有效。`,
         };
       }
 
       if (response.status === 401 || response.status === 403) {
         return {
           ok: false,
-          note: `Luma rejected the key at ${endpoint} with ${response.status}.`,
+          note: `Luma 在 ${endpoint} 拒绝了该密钥（${response.status}）。`,
         };
       }
     } catch (error) {
@@ -377,7 +603,7 @@ async function probeLumaKey(apiKey) {
 
   return {
     ok: false,
-    note: "Could not verify the Luma key against public base endpoints.",
+    note: "无法对公开基础端点校验该 Luma 密钥。",
   };
 }
 
@@ -522,11 +748,16 @@ function cleanModelId(value) {
     .trim();
 }
 
-function isLikelyImageModel(id, raw) {
-  const text = `${id} ${JSON.stringify(raw || {})}`.toLowerCase();
-  if (text.includes("embedding")) return false;
-  if (text.includes("audio")) return false;
-  return text.includes("image");
+// Prompt models are used as chat-completions LLMs for prompt text.
+// Drop rerank / embedding entries the gateway lists — they aren't
+// chat models and would fail if selected as a prompt model.
+function isUsablePromptModel(id) {
+  const text = String(id || "").toLowerCase();
+  // Non-chat tasks: embedding (incl. bge), rerank, moderation, audio.
+  if (/(rerank|embedding|embed|moderation|whisper|tts|^bge|all-proxy)/.test(text)) return false;
+  // Image-generation models can't serve as chat/prompt LLMs.
+  if (text.includes("image")) return false;
+  return true;
 }
 
 function sendJson(res, status, data) {

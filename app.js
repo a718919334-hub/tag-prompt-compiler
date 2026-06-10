@@ -3,10 +3,12 @@ const resultPage = document.querySelector("#resultPage");
 const form = document.querySelector("#setupForm");
 const backButton = document.querySelector("#backButton");
 const tagInput = document.querySelector("#tagInput");
-const promptModelSelect = document.querySelector("#promptModelSelect");
+const promptModelGrid = document.querySelector("#promptModelGrid");
 const promptModelStatus = document.querySelector("#promptModelStatus");
-const imageModelSelect = document.querySelector("#imageModelSelect");
+const imageModelGrid = document.querySelector("#imageModelGrid");
 const imageModelStatus = document.querySelector("#imageModelStatus");
+const selectedPromptNameEl = document.querySelector("#selectedPromptName");
+const selectedImageNameEl = document.querySelector("#selectedImageName");
 const intentSelect = document.querySelector("#intentSelect");
 const styleSelect = document.querySelector("#styleSelect");
 const diversitySelect = document.querySelector("#diversitySelect");
@@ -28,7 +30,9 @@ const validationLog = document.querySelector("#validationLog");
 const copyAllButton = document.querySelector("#copyAllButton");
 
 let selectedImageModel = "gemini-3.1-flash-image-preview";
+let selectedPromptModel = "local-semantic-compiler";
 let availableImageModels = [];
+let availablePromptModels = [];
 let promptValidationToken = 0;
 
 const IP_MARKER = "8K image, high-resolution character reference, clean image-to-3D source";
@@ -979,11 +983,13 @@ const collectionFamilyTemplates = {
 
 let latestResult = null;
 
-form.addEventListener("submit", (event) => {
+form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const rawTag = tagInput.value.trim();
   if (!rawTag) return;
 
+  // Local compiler builds the full structure (identity, route, diversity
+  // matrix, validation) and a fallback set of prompts.
   const result = compileAssetPrompts({
     rawTag,
     requestedIntent: intentSelect.value,
@@ -992,19 +998,35 @@ form.addEventListener("submit", (event) => {
     count: clamp(Number(countInput.value) || 6, 1, 50),
   });
 
+  const isRemote = selectedPromptModel && selectedPromptModel !== "local-semantic-compiler";
   latestResult = result;
-  result.prompt_model = promptModelSelect.value;
+  result.prompt_model = selectedPromptModel;
+  result.prompt_source = isRemote ? "lumina" : "local";
+
+  // For a remote model, every prompt must be model-authored — show a
+  // pending placeholder instead of the local draft (no local fallback).
+  if (isRemote) {
+    result.prompts.forEach((item) => {
+      item.prompt = "";
+      item.pending = true;
+    });
+  }
+
   renderResult(result);
   showResultPage();
+
+  if (isRemote) {
+    await applyLuminaPrompts(result);
+  }
 });
 
 copyAllButton.addEventListener("click", async () => {
   if (!latestResult) return;
   const text = latestResult.prompts.map((item) => item.prompt).join("\n\n");
   await navigator.clipboard.writeText(text);
-  copyAllButton.textContent = "Copied";
+  copyAllButton.textContent = "已复制";
   setTimeout(() => {
-    copyAllButton.textContent = "Copy All";
+    copyAllButton.textContent = "复制全部";
   }, 1100);
 });
 
@@ -1016,18 +1038,60 @@ exportImagesButton.addEventListener("click", async () => {
   await exportGeneratedImages();
 });
 
+// Run the batch with a bounded number of concurrent lanes (the gateway is
+// slow per image, so a few in parallel cut total time without overloading it).
+const BATCH_CONCURRENCY = 3;
+
 batchTestButton.addEventListener("click", async () => {
   if (!latestResult?.prompts?.length) return;
   batchTestButton.disabled = true;
-  batchTestButton.textContent = "Testing";
-  try {
-    for (let index = 0; index < latestResult.prompts.length; index += 1) {
+  batchTestButton.textContent = "测试中";
+
+  const prompts = latestResult.prompts;
+  let cursor = 0;
+  const lanes = Array.from({ length: Math.min(BATCH_CONCURRENCY, prompts.length) }, async () => {
+    while (cursor < prompts.length) {
+      const index = cursor++;
+      const prompt = prompts[index].prompt;
+      if (!prompt || !prompt.trim()) continue;
       const button = promptGrid.querySelector(`[data-test-index="${index}"]`);
-      await testPromptImage(latestResult.prompts[index].prompt, index, button);
+      await testPromptImage(prompt, index, button);
     }
+  });
+
+  try {
+    await Promise.all(lanes);
   } finally {
     batchTestButton.disabled = false;
-    batchTestButton.textContent = "Batch Test";
+    batchTestButton.textContent = "批量测试";
+  }
+});
+
+// Click a generated preview image to view it enlarged in a lightbox.
+const imageLightbox = document.querySelector("#imageLightbox");
+const lightboxImage = document.querySelector("#lightboxImage");
+
+function openLightbox(src) {
+  lightboxImage.src = src;
+  imageLightbox.classList.remove("is-hidden");
+}
+
+function closeLightbox() {
+  imageLightbox.classList.add("is-hidden");
+  lightboxImage.removeAttribute("src");
+}
+
+promptGrid.addEventListener("click", (event) => {
+  const img = event.target.closest(".image-preview img");
+  const src = img && img.getAttribute("src");
+  if (src) openLightbox(src);
+});
+
+imageLightbox.addEventListener("click", closeLightbox);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !imageLightbox.classList.contains("is-hidden")) {
+    closeLightbox();
   }
 });
 
@@ -1044,34 +1108,109 @@ function showSetupPage() {
   setupPage.classList.remove("is-hidden");
 }
 
+// Render a model list as labelled groups of clickable chip buttons.
+// onSelect(id) fires on click; the active chip is highlighted.
+function renderModelButtons(container, models, selectedId, labelFor, onSelect) {
+  const groups = new Map();
+  for (const model of models) {
+    const label = labelFor(model.id);
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(model);
+  }
+  container.innerHTML = Array.from(groups.entries())
+    .map(([label, items]) => {
+      const chips = items
+        .map((model) => {
+          const name = escapeHtml(model.name || model.id);
+          const active = model.id === selectedId ? " is-active" : "";
+          return `<button type="button" class="model-chip${active}" data-model="${escapeHtml(model.id)}" title="${name}">${name}</button>`;
+        })
+        .join("");
+      return `<div class="model-group"><span class="model-group-label">${escapeHtml(label)}</span><div class="model-chips">${chips}</div></div>`;
+    })
+    .join("");
+
+  container.querySelectorAll(".model-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      container.querySelectorAll(".model-chip.is-active").forEach((el) => el.classList.remove("is-active"));
+      btn.classList.add("is-active");
+      onSelect(btn.dataset.model);
+    });
+  });
+}
+
+function imageModelGroupLabel(id) {
+  const text = String(id || "").toLowerCase();
+  if (text.includes("midjourney") || text.includes("niji")) return "Midjourney";
+  if (text.startsWith("gpt-image")) return "GPT Image";
+  if (text.startsWith("gemini")) return "Nano Banana（Gemini）";
+  return "其他";
+}
+
+function promptModelGroupLabel(id) {
+  if (id === "local-semantic-compiler") return "本地编译器";
+  const text = String(id || "").toLowerCase();
+  if (text.startsWith("qwen")) return "Qwen";
+  if (text.startsWith("claude")) return "Claude";
+  if (text.startsWith("gpt") || text.startsWith("o1") || text.startsWith("o3") || text.startsWith("o4")) return "GPT / OpenAI";
+  if (text.startsWith("glm")) return "GLM";
+  if (text.startsWith("deepseek")) return "DeepSeek";
+  if (text.startsWith("minimax")) return "MiniMax";
+  if (text.startsWith("gemini")) return "Gemini";
+  if (text.startsWith("kimi") || text.startsWith("moonshot")) return "Kimi";
+  if (text.startsWith("llama")) return "Llama";
+  if (text.startsWith("grok")) return "Grok";
+  return "其他";
+}
+
+const LOCAL_PROMPT_MODEL = { id: "local-semantic-compiler", name: "Local semantic compiler" };
+
+// Keep the persistent selection labels under the title in sync.
+function updateSelectedModelsDisplay() {
+  if (selectedPromptNameEl) {
+    const match = availablePromptModels.find((model) => model.id === selectedPromptModel);
+    selectedPromptNameEl.textContent = (match && match.name) || selectedPromptModel || "—";
+  }
+  if (selectedImageNameEl) {
+    const match = availableImageModels.find((model) => model.id === selectedImageModel);
+    selectedImageNameEl.textContent = (match && match.name) || selectedImageModel || "—";
+  }
+}
+
 async function loadPromptModels() {
-  promptModelSelect.innerHTML = `<option value="local-semantic-compiler">Local semantic compiler</option>`;
+  promptModelGrid.innerHTML = `<div class="model-empty">正在加载提示词模型…</div>`;
   try {
     const response = await fetch("/api/luma/models");
     const data = await response.json().catch(() => ({}));
-    const models = Array.isArray(data.models) ? data.models : [];
-    promptModelSelect.innerHTML = models
-      .map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.name || model.id)}</option>`)
-      .join("");
-    if (!models.length) {
-      promptModelSelect.innerHTML = `<option value="local-semantic-compiler">Local semantic compiler</option>`;
-    }
-    promptModelStatus.textContent = data.note || `${models.length} prompt model${models.length === 1 ? "" : "s"} available.`;
+    const models = (Array.isArray(data.models) ? data.models : []).slice();
+    if (!models.length) models.push(LOCAL_PROMPT_MODEL);
+    availablePromptModels = models;
     const firstRemoteModel = models.find((model) => model.id !== "local-semantic-compiler");
-    if (firstRemoteModel) {
-      promptModelSelect.value = firstRemoteModel.id;
-    }
+    selectedPromptModel = firstRemoteModel ? firstRemoteModel.id : models[0].id;
+    renderModelButtons(promptModelGrid, models, selectedPromptModel, promptModelGroupLabel, (id) => {
+      selectedPromptModel = id;
+      updateSelectedModelsDisplay();
+      validateSelectedPromptModel();
+    });
+    updateSelectedModelsDisplay();
+    promptModelStatus.textContent = data.note || `共 ${models.length} 个提示词模型可用。`;
     await validateSelectedPromptModel();
   } catch (error) {
-    promptModelSelect.innerHTML = `<option value="local-semantic-compiler">Local semantic compiler</option>`;
-    promptModelStatus.textContent = "Prompt model list unavailable. Local compiler is active.";
+    selectedPromptModel = LOCAL_PROMPT_MODEL.id;
+    availablePromptModels = [LOCAL_PROMPT_MODEL];
+    renderModelButtons(promptModelGrid, [LOCAL_PROMPT_MODEL], selectedPromptModel, promptModelGroupLabel, (id) => {
+      selectedPromptModel = id;
+      updateSelectedModelsDisplay();
+    });
+    updateSelectedModelsDisplay();
+    promptModelStatus.textContent = "提示词模型列表不可用，本地编译器已启用。";
   }
 }
 
 async function validateSelectedPromptModel() {
-  const model = promptModelSelect.value;
+  const model = selectedPromptModel;
   const token = (promptValidationToken += 1);
-  promptModelStatus.textContent = `Validating ${model}...`;
+  promptModelStatus.textContent = `正在校验 ${model}…`;
 
   try {
     const response = await fetch("/api/luma/validate", {
@@ -1083,23 +1222,185 @@ async function validateSelectedPromptModel() {
     if (token !== promptValidationToken) return;
 
     promptModelStatus.textContent = data.ok
-      ? `${model} validated. ${data.note || ""}`.trim()
-      : `${model} unavailable. ${data.note || data.error || "Validation failed."}`;
+      ? `${model} 校验通过。${data.note || ""}`.trim()
+      : `${model} 不可用。${data.note || data.error || "校验失败。"}`;
   } catch (error) {
     if (token !== promptValidationToken) return;
-    promptModelStatus.textContent = `${model} validation unavailable.`;
+    promptModelStatus.textContent = `${model} 校验不可用。`;
+  }
+}
+
+// Build the chat messages that ask the selected Lumina model to author one
+// prompt per local variation brief, under the locked identity contract.
+function buildLuminaMessages(result, indices) {
+  const contract = result.identity_contract || {};
+  const briefs = indices.map((promptIndex, order) => {
+    const item = result.prompts[promptIndex];
+    const axes = (item.variation_axes || [])
+      .map((axis) => `${formatAxisName(axis.axis)}: ${axis.value}`)
+      .join("; ");
+    return `${order + 1}. ${axes}`;
+  });
+
+  const system = [
+    "You are a senior prompt engineer for image-to-3D asset reference generation.",
+    "For each numbered variation brief, write exactly one rich English image-generation prompt.",
+    "Every prompt MUST: keep one single centered subject with a clear readable silhouette;",
+    "isolate it on a clean solid shadowless light-gray background; include no extra scenery, no text, no watermark;",
+    "stay faithful to the locked identity and never include any forbidden drift.",
+    `Return ONLY a compact JSON array of exactly ${indices.length} strings, in brief order. No keys, no commentary, no code fences.`,
+  ].join(" ");
+
+  const user = JSON.stringify(
+    {
+      tag: result.raw_tag,
+      route: result.route_tag,
+      locked_identity: result.locked_identity && result.locked_identity.locked_identity,
+      asset_mode: result.asset_form_mode,
+      required_parts: contract.required_recognizable_parts,
+      invariant_geometry: contract.invariant_geometry,
+      forbidden_drift: contract.forbidden_drift_boundaries,
+      is_ip_asset: result.is_ip_asset,
+      variation_briefs: briefs,
+    },
+    null,
+    2,
+  );
+
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+// Parse the model output into a list of prompt strings (JSON array first,
+// numbered/bulleted lines as a fallback).
+function parsePromptList(content) {
+  if (!content) return null;
+  const text = String(content).trim();
+  const arrayMatch = text.match(/\[[\s\S]*\]/);
+  if (arrayMatch) {
+    try {
+      const parsed = JSON.parse(arrayMatch[0]);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.map((entry) => String(entry).trim()).filter(Boolean);
+        if (cleaned.length) return cleaned;
+      }
+    } catch (error) {
+      // fall through to line parsing
+    }
+  }
+  const lines = text
+    .split(/\n+/)
+    .map((line) => line.replace(/^\s*(?:\d+[.)]|[-*•])\s*/, "").replace(/^["']|["']$/g, "").trim())
+    .filter(Boolean);
+  return lines.length ? lines : null;
+}
+
+function ensureBackgroundClause(prompt) {
+  const text = String(prompt).trim();
+  if (/background/i.test(text)) return text;
+  return `${text}, ${BACKGROUND_CLAUSE}`;
+}
+
+// Author every prompt with the selected Lumina model. Briefs are split into
+// small chunks fired concurrently (so the model doesn't serialize one huge
+// generation), results stream in as each chunk lands, and unfilled briefs are
+// retried over a few rounds. There is NO local fallback.
+const PROMPT_CHUNK = 3;
+const PROMPT_GEN_CONCURRENCY = 4;
+
+async function applyLuminaPrompts(result) {
+  const model = result.prompt_model;
+  const total = result.prompts.length;
+  if (!total) return;
+
+  const MAX_ROUNDS = 3;
+  const isFilled = (index) => Boolean(result.prompts[index].prompt && result.prompts[index].prompt.trim());
+  const updateProgress = (round) => {
+    const done = result.prompts.filter((_, index) => isFilled(index)).length;
+    batchSummary.textContent = `正在用 ${model} 生成提示词…（${done}/${total}${round > 1 ? `，第 ${round} 轮` : ""}）`;
+  };
+  let lastError = "";
+
+  for (let round = 1; round <= MAX_ROUNDS; round += 1) {
+    if (latestResult !== result) return;
+    const missing = result.prompts.map((_, index) => index).filter((index) => !isFilled(index));
+    if (!missing.length) break;
+
+    // Split the still-missing briefs into chunks and run them through a
+    // bounded pool of concurrent /api/luma/generate calls.
+    const chunks = [];
+    for (let i = 0; i < missing.length; i += PROMPT_CHUNK) {
+      chunks.push(missing.slice(i, i + PROMPT_CHUNK));
+    }
+    updateProgress(round);
+
+    let cursor = 0;
+    const lanes = Array.from({ length: Math.min(PROMPT_GEN_CONCURRENCY, chunks.length) }, async () => {
+      while (cursor < chunks.length) {
+        if (latestResult !== result) return;
+        const chunk = chunks[cursor++];
+        try {
+          const response = await fetch("/api/luma/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model,
+              messages: buildLuminaMessages(result, chunk),
+              max_tokens: Math.min(4000, 400 + chunk.length * 260),
+            }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!data.ok) throw new Error(data.error || "生成失败。");
+          const generated = parsePromptList(data.content);
+          if (!generated || !generated.length) throw new Error("未能从模型输出解析出提示词。");
+
+          const applied = Math.min(generated.length, chunk.length);
+          for (let i = 0; i < applied; i += 1) {
+            const idx = chunk[i];
+            result.prompts[idx].prompt = ensureBackgroundClause(generated[i]);
+            result.prompts[idx].pending = false;
+            delete result.prompts[idx].error;
+          }
+          if (latestResult === result) {
+            renderResult(result);
+            updateProgress(round);
+          }
+        } catch (error) {
+          lastError = error.message || String(error);
+        }
+      }
+    });
+    await Promise.all(lanes);
+  }
+
+  if (latestResult !== result) return;
+
+  const stillMissing = result.prompts.map((_, index) => index).filter((index) => !isFilled(index));
+  if (stillMissing.length) {
+    // No local fallback — surface the gap instead of filling it locally.
+    for (const idx of stillMissing) {
+      result.prompts[idx].pending = false;
+      result.prompts[idx].error = `（${model} 未生成此条，请重新生成）`;
+    }
+    renderResult(result);
+    batchSummary.textContent = `${model} 仅生成 ${total - stillMissing.length}/${total} 条${lastError ? `（${lastError}）` : ""}，未使用本地兜底。`;
+  } else {
+    renderResult(result);
+    batchSummary.textContent = `${model} 已生成全部 ${total} 条提示词。`;
   }
 }
 
 async function loadDeerModels() {
-  imageModelSelect.innerHTML = `<option value="gemini-3.1-flash-image-preview">gemini-3.1-flash-image-preview</option>`;
-  imageModelStatus.textContent = "Loading image models...";
+  imageModelGrid.innerHTML = `<div class="model-empty">正在加载生图模型…</div>`;
+  imageModelStatus.textContent = "正在加载生图模型…";
   try {
     const response = await fetch("/api/deer/models");
     const data = await response.json().catch(() => ({}));
     const models = Array.isArray(data.models) ? data.models : [];
     if (!models.length) {
-      throw new Error(data.error || "No image models returned.");
+      throw new Error(data.error || "未返回任何生图模型。");
     }
     availableImageModels = models;
     const preferredModel =
@@ -1107,29 +1408,23 @@ async function loadDeerModels() {
       models.find((model) => model.id.includes("gemini") && model.id.includes("image")) ||
       models[0];
     selectedImageModel = preferredModel.id;
-    imageModelStatus.textContent = data.note || `${models.length} image model${models.length === 1 ? "" : "s"} available.`;
-    imageModelSelect.innerHTML = models
-      .map(
-        (model) =>
-          `<option value="${escapeHtml(model.id)}" ${model.id === selectedImageModel ? "selected" : ""}>${escapeHtml(model.name || model.id)}</option>`,
-      )
-      .join("");
-    imageModelSelect.value = selectedImageModel;
+    imageModelStatus.textContent = data.note || `共 ${models.length} 个生图模型可用。`;
+    renderModelButtons(imageModelGrid, models, selectedImageModel, imageModelGroupLabel, (id) => {
+      selectedImageModel = id;
+      updateSelectedModelsDisplay();
+    });
+    updateSelectedModelsDisplay();
   } catch (error) {
     availableImageModels = [{ id: "gemini-3.1-flash-image-preview", name: "gemini-3.1-flash-image-preview" }];
     selectedImageModel = "gemini-3.1-flash-image-preview";
-    imageModelStatus.textContent = error.message || "Image model list unavailable. Default model is active.";
-    imageModelSelect.innerHTML = `<option value="${selectedImageModel}">${selectedImageModel}</option>`;
+    imageModelStatus.textContent = error.message || "生图模型列表不可用，默认模型已启用。";
+    renderModelButtons(imageModelGrid, availableImageModels, selectedImageModel, imageModelGroupLabel, (id) => {
+      selectedImageModel = id;
+      updateSelectedModelsDisplay();
+    });
+    updateSelectedModelsDisplay();
   }
 }
-
-imageModelSelect.addEventListener("change", () => {
-  selectedImageModel = imageModelSelect.value;
-});
-
-promptModelSelect.addEventListener("change", () => {
-  validateSelectedPromptModel();
-});
 
 function compileAssetPrompts({ rawTag, requestedIntent, requestedStyle, diversityLevel, count }) {
   const normalizedTag = normalizeTag(rawTag);
@@ -1680,15 +1975,25 @@ function validatePrompt({ prompt, route, contract, assetFormMode, existingPrompt
   };
 }
 
+function diversityLabelCn(level) {
+  const map = { balanced: "均衡", expanded: "扩展", maximum: "最大（安全）" };
+  return map[level] || toTitleCase(level || "");
+}
+
+function validationStatusCn(status) {
+  const map = { PASS: "通过", DRIFT_ERROR: "偏移" };
+  return map[status] || status;
+}
+
 function renderResult(result) {
-  resultTitle.textContent = `${result.raw_tag} prompts`;
-  selectedImageModelText.textContent = `Image test model: ${selectedImageModel}`;
-  routeTagEl.textContent = `${result.route_tag} (${Math.round(result.ip_confidence * 100)}%)`;
+  resultTitle.textContent = `${result.raw_tag} · 提示词`;
+  selectedImageModelText.textContent = `生图测试模型：${selectedImageModel}`;
+  routeTagEl.textContent = `${result.route_tag}（${Math.round(result.ip_confidence * 100)}%）`;
   lockedIdentityEl.textContent = `${result.locked_identity.locked_identity} · ${result.locked_identity.ambiguity_state}`;
   assetModeEl.textContent = result.asset_form_mode;
-  diversitySummaryEl.textContent = `${toTitleCase(result.diversity_level)} · ${result.diversity_matrix.length} planned rows`;
-  validationSummaryEl.textContent = `${result.prompts.length} PASS / ${result.validation_log.filter((item) => item.status === "DRIFT_ERROR").length} regenerated`;
-  batchSummary.textContent = `${result.prompts.length} prompts compiled for ${result.locked_identity.locked_identity}. Prompt model: ${result.prompt_model || "local-semantic-compiler"}.`;
+  diversitySummaryEl.textContent = `${diversityLabelCn(result.diversity_level)} · 计划 ${result.diversity_matrix.length} 条`;
+  validationSummaryEl.textContent = `${result.prompts.length} 通过 / ${result.validation_log.filter((item) => item.status === "DRIFT_ERROR").length} 重新生成`;
+  batchSummary.textContent = `已为「${result.locked_identity.locked_identity}」编译 ${result.prompts.length} 条提示词。提示词模型：${result.prompt_model || "local-semantic-compiler"}。`;
   renderPrompts(result);
   renderLog(result.validation_log);
 }
@@ -1772,8 +2077,14 @@ function renderAxes(prompts) {
     .join("");
 }
 
+function imageModelName(id) {
+  const match = availableImageModels.find((model) => model.id === id);
+  return (match && match.name) || id;
+}
+
 function renderPrompts(result) {
   promptGrid.className = "prompt-grid";
+  const currentImageModelName = imageModelName(selectedImageModel);
   promptGrid.innerHTML = result.prompts
     .map(
       (item, index) => {
@@ -1784,13 +2095,13 @@ function renderPrompts(result) {
             <div class="prompt-head">
               <p class="prompt-title">${escapeHtml(promptTitle)}</p>
               <div class="prompt-actions">
-                <button class="test-button" type="button" data-test-index="${index}">Test</button>
-                <button class="copy-button" type="button" data-copy-index="${index}">Copy</button>
+                <button class="test-button" type="button" data-test-index="${index}">测试</button>
+                <button class="copy-button" type="button" data-copy-index="${index}">复制</button>
               </div>
             </div>
-            <pre class="prompt-body">${escapeHtml(item.prompt)}</pre>
+            <pre class="prompt-body${item.prompt ? "" : " is-pending"}">${escapeHtml(item.prompt || item.error || "正在生成…")}</pre>
             <div class="prompt-meta">
-              <span class="tag ok">${item.validation.status}</span>
+              <span class="tag ${item.pending ? "warn" : item.error ? "bad" : "ok"}">${item.pending ? "生成中" : item.error ? "未生成" : validationStatusCn(item.validation.status)}</span>
               <span class="tag info">${escapeHtml(result.route_tag)}</span>
               ${item.variation_axes
                 .slice(0, 5)
@@ -1800,8 +2111,9 @@ function renderPrompts(result) {
           </div>
           <div class="preview-side">
             <div class="image-preview" data-preview-index="${index}" aria-live="polite">
-              <div class="preview-message">No preview yet.</div>
+              <div class="preview-message">暂无预览。</div>
             </div>
+            <div class="preview-model" data-model-index="${index}">生图模型：${escapeHtml(currentImageModelName)}</div>
           </div>
         </article>
       `;
@@ -1820,9 +2132,9 @@ function renderPrompts(result) {
     button.addEventListener("click", async () => {
       const index = Number(button.dataset.copyIndex);
       await navigator.clipboard.writeText(result.prompts[index].prompt);
-      button.textContent = "Copied";
+      button.textContent = "已复制";
       setTimeout(() => {
-        button.textContent = "Copy";
+        button.textContent = "复制";
       }, 1000);
     });
   });
@@ -1831,24 +2143,29 @@ function renderPrompts(result) {
 function getPromptCardTitle(result, item, index) {
   const selected = Object.fromEntries(item.variation_axes.map((axis) => [axis.axis, axis.value]));
   if (selected.collection_asset_identity) {
-    return `${toTitleCase(selected.collection_asset_identity)} · Prompt ${index + 1}`;
+    return `${toTitleCase(selected.collection_asset_identity)} · 提示词 ${index + 1}`;
   }
   if (selected.theme_asset_identity) {
-    return `${toTitleCase(selected.theme_asset_identity)} · Prompt ${index + 1}`;
+    return `${toTitleCase(selected.theme_asset_identity)} · 提示词 ${index + 1}`;
   }
-  return `${result.locked_identity.locked_identity} · Prompt ${index + 1}`;
+  return `${result.locked_identity.locked_identity} · 提示词 ${index + 1}`;
 }
 
 async function testPromptImage(prompt, index, button) {
+  if (!prompt || !String(prompt).trim()) return;
+
   const preview = promptGrid.querySelector(`[data-preview-index="${index}"]`);
   if (!preview) return;
 
+  const modelFooter = preview.parentElement.querySelector(".preview-model");
+  if (modelFooter) modelFooter.textContent = `生图模型：${imageModelName(selectedImageModel)}`;
+
   if (button) {
     button.disabled = true;
-    button.textContent = "Testing";
+    button.textContent = "测试中";
   }
   preview.className = "image-preview is-loading";
-  preview.innerHTML = `<div class="preview-message">Generating image with ${escapeHtml(selectedImageModel)}...</div>`;
+  preview.innerHTML = `<div class="preview-message">正在用 ${escapeHtml(selectedImageModel)} 生成图片…</div>`;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 130000);
@@ -1863,33 +2180,32 @@ async function testPromptImage(prompt, index, button) {
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-      throw new Error(data.error || `Image generation failed with ${response.status}.`);
+      throw new Error(data.error || `生图失败（${response.status}）。`);
     }
     if (!data.imageUrl) {
-      throw new Error("Image generation completed but no image URL was returned.");
+      throw new Error("生图完成，但未返回图片地址。");
     }
 
     preview.className = "image-preview has-image";
     preview.innerHTML = `
-      <img src="${escapeHtml(data.imageUrl)}" alt="Generated test image for prompt ${index + 1}" />
+      <img src="${escapeHtml(data.imageUrl)}" alt="提示词 ${index + 1} 的测试图" />
       <div class="preview-caption">
-        <span class="tag ok">IMAGE READY</span>
+        <span class="tag ok">图片就绪</span>
         <span class="tag">${escapeHtml(data.source || "deerapi")}</span>
-        <span class="tag">${escapeHtml(selectedImageModel)}</span>
       </div>
     `;
   } catch (error) {
     const message =
       error.name === "AbortError"
-        ? "Image generation timed out. DeerAPI did not return before the local timeout."
-        : error.message || "Image generation failed.";
+        ? "生图超时，DeerAPI 未在本地超时前返回。"
+        : error.message || "生图失败。";
     preview.className = "image-preview has-error";
     preview.innerHTML = `<div class="preview-message">${escapeHtml(message)}</div>`;
   } finally {
     clearTimeout(timeout);
     if (button) {
       button.disabled = false;
-      button.textContent = "Test";
+      button.textContent = "测试";
     }
   }
 }
@@ -1897,15 +2213,15 @@ async function testPromptImage(prompt, index, button) {
 async function exportGeneratedImages() {
   const images = Array.from(promptGrid.querySelectorAll(".image-preview img"));
   if (!images.length) {
-    exportImagesButton.textContent = "No Images";
+    exportImagesButton.textContent = "无图片";
     setTimeout(() => {
-      exportImagesButton.textContent = "Export Images";
+      exportImagesButton.textContent = "导出图片";
     }, 1200);
     return;
   }
 
   exportImagesButton.disabled = true;
-  exportImagesButton.textContent = "Exporting";
+  exportImagesButton.textContent = "导出中";
 
   try {
     for (let index = 0; index < images.length; index += 1) {
@@ -1919,9 +2235,9 @@ async function exportGeneratedImages() {
       link.remove();
       await wait(160);
     }
-    exportImagesButton.textContent = "Exported";
+    exportImagesButton.textContent = "已导出";
     setTimeout(() => {
-      exportImagesButton.textContent = "Export Images";
+      exportImagesButton.textContent = "导出图片";
     }, 1200);
   } finally {
     exportImagesButton.disabled = false;
@@ -1933,12 +2249,12 @@ function renderLog(logs) {
   validationLog.className = "log-list";
   if (!issueLogs.length) {
     validationLog.className = "log-list empty-state";
-    validationLog.innerHTML = "No drift or structural redundancy issues surfaced.";
+    validationLog.innerHTML = "未发现偏移或结构冗余问题。";
     return;
   }
 
   const issueCounts = issueLogs.reduce((acc, log) => {
-    const key = log.issues[0] || "Regenerated unsafe candidate.";
+    const key = log.issues[0] || "已重新生成不安全候选。";
     acc[key] = (acc[key] || 0) + 1;
     return acc;
   }, {});
@@ -1949,9 +2265,9 @@ function renderLog(logs) {
       ([issue, count], index) => `
         <div class="log-card">
           <div>
-            <span class="tag bad">REGENERATED</span>
-            <span class="tag">issue ${index + 1}</span>
-            <span class="tag">${count} candidate${count === 1 ? "" : "s"}</span>
+            <span class="tag bad">已重生成</span>
+            <span class="tag">问题 ${index + 1}</span>
+            <span class="tag">${count} 个候选</span>
           </div>
           <div class="muted-text">${escapeHtml(issue)}</div>
         </div>
