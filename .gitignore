@@ -1,0 +1,5 @@
+.env.local
+server.*.log
+*.out.log
+*.err.log
+node_modules/

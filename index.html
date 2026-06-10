@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TAG to 3D Asset Prompt Compiler</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section id="setupPage" class="setup-page">
+        <div class="brand-block">
+          <p class="eyebrow">3D Asset Semantic Compiler</p>
+          <h1>TAG to Prompt Setup</h1>
+        </div>
+
+        <form id="setupForm" class="setup-form">
+          <label class="field tag-field">
+            <span>TAG</span>
+            <input id="tagInput" name="tag" autocomplete="off" placeholder="Enter one asset tag" required />
+          </label>
+
+          <label class="field">
+            <span>Prompt model</span>
+            <select id="promptModelSelect" name="promptModel"></select>
+          </label>
+
+          <label class="field">
+            <span>Image test model</span>
+            <select id="imageModelSelect" name="imageModel"></select>
+          </label>
+
+          <label class="field compact-field">
+            <span>Prompt count</span>
+            <input id="countInput" name="count" type="number" min="1" max="50" value="8" />
+          </label>
+
+          <details class="advanced-panel">
+            <summary>Prompt profile</summary>
+            <div class="advanced-grid">
+              <label class="field">
+                <span>Use intent</span>
+                <select id="intentSelect" name="intent">
+                  <option value="auto">Auto resolve</option>
+                  <option value="neutral 3D asset">Neutral 3D asset</option>
+                  <option value="product-like object">Product-like object</option>
+                  <option value="anatomical reference">Anatomical reference</option>
+                  <option value="industrial component">Industrial component</option>
+                  <option value="collectible figurine">Collectible figurine</option>
+                  <option value="stylized game asset">Stylized game asset</option>
+                  <option value="realistic scan-like asset">Realistic scan-like asset</option>
+                  <option value="toy-like model">Toy-like model</option>
+                  <option value="fantasy concept asset">Fantasy concept asset</option>
+                  <option value="sci-fi concept asset">Sci-fi concept asset</option>
+                  <option value="architectural kit piece">Architectural kit piece</option>
+                  <option value="modular asset component">Modular asset component</option>
+                  <option value="character reference asset">Character reference asset</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Style</span>
+                <select id="styleSelect" name="style">
+                  <option value="auto">Auto resolve</option>
+                  <option value="realistic">Realistic</option>
+                  <option value="lightly stylized">Lightly stylized</option>
+                  <option value="toy-like">Toy-like</option>
+                  <option value="hand-painted">Hand-painted</option>
+                  <option value="low-poly">Low-poly</option>
+                  <option value="fantasy concept">Fantasy concept</option>
+                  <option value="sci-fi concept">Sci-fi concept</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Diversity</span>
+                <select id="diversitySelect" name="diversity">
+                  <option value="balanced">Balanced</option>
+                  <option value="expanded" selected>Expanded</option>
+                  <option value="maximum">Maximum safe</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <p id="promptModelStatus" class="inline-status">Loading prompt models...</p>
+          <p id="imageModelStatus" class="inline-status">Loading image models...</p>
+
+          <button class="compile-button" type="submit">Generate</button>
+        </form>
+      </section>
+
+      <section id="resultPage" class="result-page is-hidden">
+        <header class="result-header">
+          <div>
+            <button id="backButton" class="ghost-button slim-button" type="button">Back</button>
+            <p class="eyebrow">Prompt Test Workspace</p>
+            <h1 id="resultTitle">Generated Prompts</h1>
+            <p id="selectedImageModelText" class="section-subtitle">Image test model: -</p>
+          </div>
+          <div class="button-row">
+            <button id="copyAllButton" class="ghost-button" type="button">Copy All</button>
+            <button id="exportImagesButton" class="ghost-button" type="button">Export Images</button>
+            <button id="batchTestButton" class="compile-button" type="button">Batch Test</button>
+          </div>
+        </header>
+
+        <section class="status-strip" aria-live="polite">
+          <div>
+            <span class="status-label">Route</span>
+            <strong id="routeTag">-</strong>
+          </div>
+          <div>
+            <span class="status-label">Locked identity</span>
+            <strong id="lockedIdentity">-</strong>
+          </div>
+          <div>
+            <span class="status-label">Asset mode</span>
+            <strong id="assetMode">-</strong>
+          </div>
+          <div>
+            <span class="status-label">Diversity</span>
+            <strong id="diversitySummary">-</strong>
+          </div>
+          <div>
+            <span class="status-label">Validation</span>
+            <strong id="validationSummary">-</strong>
+          </div>
+        </section>
+
+        <section class="output-section">
+          <div class="section-head">
+            <div>
+              <h2>Prompts and image previews</h2>
+              <p id="batchSummary" class="section-subtitle">Generate prompts from the setup page first.</p>
+            </div>
+          </div>
+          <div id="promptGrid" class="prompt-grid empty-state">Generated prompts will appear here.</div>
+        </section>
+
+        <section class="output-section compact-log-section">
+          <div class="section-head">
+            <div>
+              <h2>Quality Check</h2>
+              <p class="section-subtitle">Only drift or redundancy issues are surfaced here.</p>
+            </div>
+          </div>
+          <div id="validationLog" class="log-list empty-state">No issues yet.</div>
+        </section>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
